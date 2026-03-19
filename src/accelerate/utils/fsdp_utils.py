@@ -737,7 +737,16 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
         for name, param in model.named_parameters():
             if param.requires_grad and param.dtype != torch.float32:
                 upcasted_params.append(name)
-                param = param.to(torch.float32)
+                # We must replace the parameter on its parent module via setattr.
+                # Simply doing `param = param.to(...)` only rebinds a local variable,
+                # and `param.data = param.data.to(...)` crashes on DTensor params
+                # after `fully_shard`. Using setattr on the parent module works for
+                # both regular and DTensor parameters.
+                *module_path, param_name = name.split(".")
+                parent = model
+                for part in module_path:
+                    parent = getattr(parent, part)
+                setattr(parent, param_name, torch.nn.Parameter(param.to(torch.float32), requires_grad=True))
         if accelerator.is_main_process and upcasted_params:
             warnings.warn(
                 "FSDP upcast of low precision parameters to fp32 (since mixed_precision != 'no') may affect the precision of model checkpoints. "

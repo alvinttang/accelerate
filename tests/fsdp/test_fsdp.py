@@ -471,6 +471,84 @@ class FSDP2PluginIntegration(FSDPPluginIntegration):
 
         AcceleratorState._reset_state(True)
 
+    def test_fsdp2_mixed_precision_upcast_modifies_model_params(self):
+        """Test that FSDP2 mixed-precision upcast actually modifies the model's parameters.
+
+        Regression test for https://github.com/huggingface/accelerate/issues/3979
+        where `param = param.to(torch.float32)` only rebinds a local variable.
+        """
+        import sys
+        from types import ModuleType
+        from unittest.mock import Mock, patch
+
+        from accelerate.utils.fsdp_utils import fsdp2_prepare_model
+
+        # Create a simple model with bf16 parameters (nested modules to test dotted names)
+        model = torch.nn.Sequential(
+            torch.nn.Linear(4, 4),
+            torch.nn.Linear(4, 4),
+        )
+        # Cast to bf16 to simulate mixed-precision scenario
+        model = model.to(dtype=torch.bfloat16)
+
+        # Verify params are bf16 before
+        for param in model.parameters():
+            assert param.dtype == torch.bfloat16, f"Expected bf16 before upcast, got {param.dtype}"
+
+        # Mock accelerator with mixed_precision enabled
+        mock_accelerator = Mock()
+        mock_accelerator.mixed_precision = "bf16"
+        mock_accelerator.is_main_process = False
+        mock_accelerator.state.fsdp_plugin = Mock()
+        mock_accelerator.state.fsdp_plugin.reshard_after_forward = True
+        mock_accelerator.state.fsdp_plugin.cpu_offload = None
+        mock_accelerator.state.fsdp_plugin.mixed_precision_policy = None
+        mock_accelerator.state.fsdp_plugin.cpu_ram_efficient_loading = False
+        mock_accelerator.state.fsdp_plugin.ignored_modules = None
+        mock_accelerator.parallelism_config = Mock()
+        mock_accelerator.parallelism_config.fsdp_dim_names = None
+
+        # Use spec=[] so hasattr(mock_accelerator, "torch_device_mesh") returns False
+        mock_accelerator_with_spec = Mock(wraps=mock_accelerator, spec=[
+            "mixed_precision", "is_main_process", "state", "parallelism_config",
+        ])
+        mock_accelerator_with_spec.mixed_precision = "bf16"
+        mock_accelerator_with_spec.is_main_process = False
+        mock_accelerator_with_spec.state = mock_accelerator.state
+        mock_accelerator_with_spec.parallelism_config = mock_accelerator.parallelism_config
+
+        # We need to mock `torch.distributed.fsdp` module since fsdp2_prepare_model does a local import
+        mock_fsdp_module_class = type("FSDPModule", (), {})
+
+        def mock_fully_shard(module, **kwargs):
+            return module
+
+        mock_fsdp_mod = ModuleType("torch.distributed.fsdp")
+        mock_fsdp_mod.FSDPModule = mock_fsdp_module_class
+        mock_fsdp_mod.MixedPrecisionPolicy = Mock
+        mock_fsdp_mod.fully_shard = mock_fully_shard
+
+        original_fsdp = sys.modules.get("torch.distributed.fsdp")
+        sys.modules["torch.distributed.fsdp"] = mock_fsdp_mod
+        try:
+            with patch("accelerate.utils.fsdp_utils.is_torch_version", return_value=False):
+                with patch("accelerate.utils.fsdp_utils.fsdp2_prepare_auto_wrap_policy", return_value=None):
+                    result = fsdp2_prepare_model(mock_accelerator_with_spec, model)
+        finally:
+            if original_fsdp is not None:
+                sys.modules["torch.distributed.fsdp"] = original_fsdp
+            else:
+                del sys.modules["torch.distributed.fsdp"]
+
+        # The key assertion: parameters must now be fp32, NOT still bf16
+        for name, param in result.named_parameters():
+            assert param.dtype == torch.float32, (
+                f"Parameter '{name}' is {param.dtype} after upcast, expected float32. "
+                "The upcast is a no-op (see issue #3979)."
+            )
+
+        AcceleratorState._reset_state(True)
+
 
 @run_first
 # Skip this test when TorchXLA is available because accelerate.launch does not support TorchXLA FSDP.
