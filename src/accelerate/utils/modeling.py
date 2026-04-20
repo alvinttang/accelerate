@@ -1393,8 +1393,21 @@ def infer_auto_device_map(
         device = devices[current_device]
         current_max_size = max_memory[device] if device != "disk" else None
         current_memory_reserved = 0
-        # Reduce max size available by the largest layer.
-        if devices[current_device] in main_devices:
+        # Reduce max size available by the largest layer, so that any layer
+        # offloaded to CPU/disk can be loaded back on the main device for its
+        # forward pass. In the single-GPU setup, if the largest layer is
+        # itself bigger than the device, it will never be loaded back here
+        # and reserving for it would make `current_max_size` negative and
+        # offload every smaller module too (see
+        # https://github.com/huggingface/accelerate/issues/3041). We only
+        # skip the reservation in that single-GPU case so multi-GPU layouts
+        # preserve the documented "GPU 0 has room for CPU-offloaded layers"
+        # invariant.
+        if (
+            devices[current_device] in main_devices
+            and current_max_size is not None
+            and (max_layer_size <= current_max_size or len(gpus) > 1)
+        ):
             current_max_size = current_max_size - max_layer_size
             current_memory_reserved = max_layer_size
 
@@ -1525,7 +1538,12 @@ def infer_auto_device_map(
         if device_memory_used[device] == 0 and fallback_allocation and device != "disk":
             # We try to allocate a module that fits in the size limit using BFS.
             # Recompute the current max size as we need to consider the current module as well.
-            current_max_size = max_memory[device] - max(max_layer_size, module_size_with_ties)
+            # Same guard as above: in single-GPU setups, don't subtract a
+            # max_layer_size that exceeds the device's own budget (see #3041).
+            if len(gpus) <= 1 and max_layer_size > max_memory[device]:
+                current_max_size = max_memory[device] - module_size_with_ties
+            else:
+                current_max_size = max_memory[device] - max(max_layer_size, module_size_with_ties)
 
             fallback_module_name, fallback_module, remaining_modules = fallback_allocate(
                 modules_to_treat,

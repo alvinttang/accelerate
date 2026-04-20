@@ -876,6 +876,39 @@ class ModelingUtilsTester(unittest.TestCase):
         expected_device_map = {"batchnorm": 0, "linear1": "disk", "linear2": "disk"}
         assert device_map == expected_device_map
 
+    def test_infer_auto_device_map_with_oversized_max_layer(self):
+        # Regression test for https://github.com/huggingface/accelerate/issues/3041
+        # When the largest (non-splittable) layer in the model is bigger than the max memory
+        # available on the main device, we must NOT reserve that layer's size on the main
+        # device: reserving it would make the device's effective budget negative (or zero),
+        # which previously caused every smaller module to be offloaded to CPU even when
+        # plenty of GPU memory was available.
+        class ImbalancedModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                # Two "small" modules that together fit comfortably on device 0.
+                self.small1 = nn.Linear(10, 10)  # ~440 B
+                self.small2 = nn.Linear(10, 10)  # ~440 B
+                # One "big" module that cannot fit on device 0 at all.
+                self.big = nn.Linear(10, 1000)  # ~44 KB
+
+        model = ImbalancedModel()
+        sizes = compute_module_sizes(model)
+        big_size = sizes["big"]
+        small_total = sizes["small1"] + sizes["small2"]
+        # Device 0 can hold both small modules but not the big one.
+        max_memory = {0: small_total + 8, "cpu": big_size * 4}
+        assert max_memory[0] < big_size  # precondition of the bug
+
+        device_map = infer_auto_device_map(
+            model, max_memory=max_memory, no_split_module_classes=["Linear"]
+        )
+
+        # The small modules must be on device 0 and the big module offloaded to cpu.
+        assert device_map["small1"] == 0, device_map
+        assert device_map["small2"] == 0, device_map
+        assert device_map["big"] == "cpu", device_map
+
     @require_non_cpu
     def test_get_balanced_memory(self):
         model = ModelForTest()
